@@ -29,6 +29,7 @@ import { EventList } from "../components/resourceList/EventList.tsx";
 import { ConditionType } from "../utils/conditions.ts";
 import { LogsViewer } from "../components/resourceDetail/LogsViewer.tsx";
 import { useAppConfig, isFluxReconciliationAllowed } from "../store/appConfigStore.tsx";
+import { findApiResource } from "../utils/k8s.ts";
 
 // Utility function to parse inventory entry ID and extract resource info
 interface InventoryResourceInfo {
@@ -496,9 +497,15 @@ export function KustomizationDetails() {
 
     const watches: Array<{ path: string; callback: (event: any) => void; params?: Record<string, string> }> = [];
 
+    // Resolve the Kustomization API path from discovery so we never pin a version the
+    // cluster no longer serves (Flux drops deprecated versions between releases)
+    const kustomizationApi = findApiResource(apiResourceStore.apiResources || [], 'kustomize.toolkit.fluxcd.io', 'Kustomization');
+    const kustomizationBaseApiPath = kustomizationApi?.apiPath || '/k8s/apis/kustomize.toolkit.fluxcd.io/v1';
+    const kustomizationPlural = kustomizationApi?.name || 'kustomizations';
+
     // Always watch for the kustomization itself (namespaced)
     watches.push({
-      path: `/k8s/apis/kustomize.toolkit.fluxcd.io/v1/namespaces/${ns}/kustomizations?watch=true`,
+      path: `${kustomizationBaseApiPath}/namespaces/${ns}/${kustomizationPlural}?watch=true`,
       callback: (event: { type: string; object: Kustomization }) => {
         if (event.type === "ADDED" || event.type === "MODIFIED") {
           if (event.object.metadata.name === name) {
@@ -521,7 +528,7 @@ export function KustomizationDetails() {
 
     // Cluster-wide watch to maintain a full list of Kustomizations for dependency graph
     watches.push({
-      path: `/k8s/apis/kustomize.toolkit.fluxcd.io/v1/kustomizations?watch=true`,
+      path: `${kustomizationBaseApiPath}/${kustomizationPlural}?watch=true`,
       callback: (event: { type: string; object: Kustomization }) => {
         if (event.type === 'ADDED') {
           setAllKustomizations(prev => {

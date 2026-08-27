@@ -27,6 +27,7 @@ import { Tabs } from "../components/Tabs.tsx";
 import { EventList } from "../components/resourceList/EventList.tsx";
 import { ConditionType } from "../utils/conditions.ts";
 import { fluxSourceReconciling } from "../components/resourceList/FluxSourceStatusBadges.tsx";
+import { findApiResource } from "../utils/k8s.ts";
 
 type FluxSourceKind = "GitRepository" | "HelmRepository" | "HelmChart" | "OCIRepository" | "Bucket";
 
@@ -189,10 +190,10 @@ export function SourceDetails() {
 
     const controllers: AbortController[] = [];
 
-    const api = (apiResources || []).find(
-      (r) => r.group === "source.toolkit.fluxcd.io" && r.kind === kind,
-    );
-    const baseApiPath = api?.apiPath || "/k8s/apis/source.toolkit.fluxcd.io/v1beta2";
+    const api = findApiResource(apiResources || [], "source.toolkit.fluxcd.io", kind);
+    // Fall back to the GA version; the beta versions were removed in Flux 2.8
+    const ctxPrefix = currentContext ? `/k8s/${encodeURIComponent(currentContext)}` : "/k8s";
+    const baseApiPath = api?.apiPath || `${ctxPrefix}/apis/source.toolkit.fluxcd.io/v1`;
     const pluralName =
       api?.name ||
       ((): string => {

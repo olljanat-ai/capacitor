@@ -27,6 +27,7 @@ import { HelmHistory } from "../components/resourceDetail/HelmHistory.tsx";
 import { ConditionType } from "../utils/conditions.ts";
 import { LogsViewer } from "../components/resourceDetail/LogsViewer.tsx";
 import { useAppConfig, isFluxReconciliationAllowed } from "../store/appConfigStore.tsx";
+import { findApiResource } from "../utils/k8s.ts";
 import { ValuesFromViewer } from "../components/resourceDetail/ValuesFromViewer.tsx";
 
 export function HelmReleaseDetails() {
@@ -197,9 +198,13 @@ export function HelmReleaseDetails() {
         const namespace = chartRef.namespace || hr.metadata.namespace;
         const ctxName = apiResourceStore.contextInfo?.current ? encodeURIComponent(apiResourceStore.contextInfo.current) : '';
         const k8sPrefix = ctxName ? `/k8s/${ctxName}` : '/k8s';
-        
-        // Fetch OCIRepository resource
-        const url = `${k8sPrefix}/apis/source.toolkit.fluxcd.io/v1beta2/namespaces/${namespace}/ocirepositories/${chartRef.name}`;
+
+        // Fetch OCIRepository resource, using the version the cluster serves.
+        // Flux 2.8 removed source.toolkit.fluxcd.io/v1beta2, so v1 is the fallback.
+        const ociApi = findApiResource(apiResourceStore.apiResources || [], 'source.toolkit.fluxcd.io', 'OCIRepository');
+        const ociBaseApiPath = ociApi?.apiPath || `${k8sPrefix}/apis/source.toolkit.fluxcd.io/v1`;
+        const ociPlural = ociApi?.name || 'ocirepositories';
+        const url = `${ociBaseApiPath}/namespaces/${namespace}/${ociPlural}/${chartRef.name}`;
         const response = await fetch(url);
         if (!response.ok) {
           setChartRefVersion(null);
@@ -228,8 +233,10 @@ export function HelmReleaseDetails() {
     const controllers: AbortController[] = [];
 
     // Resolve API path and plural for HelmRelease dynamically
-    const helmReleaseApi = (apiResourceStore.apiResources || []).find(r => r.group === 'helm.toolkit.fluxcd.io' && r.kind === 'HelmRelease');
-    const baseApiPath = helmReleaseApi?.apiPath || '/k8s/apis/helm.toolkit.fluxcd.io/v2beta1';
+    const helmReleaseApi = findApiResource(apiResourceStore.apiResources || [], 'helm.toolkit.fluxcd.io', 'HelmRelease');
+    // Fall back to the GA version; v2beta1/v2beta2 were removed in Flux 2.8
+    const hrCtxName = apiResourceStore.contextInfo?.current ? encodeURIComponent(apiResourceStore.contextInfo.current) : '';
+    const baseApiPath = helmReleaseApi?.apiPath || `${hrCtxName ? `/k8s/${hrCtxName}` : '/k8s'}/apis/helm.toolkit.fluxcd.io/v2`;
     const pluralName = helmReleaseApi?.name || 'helmreleases';
 
     // Watch HelmRelease itself (Flux CRD)
