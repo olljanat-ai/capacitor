@@ -277,20 +277,56 @@ export const updateKustomizationMatchingGitRepositories = (kustomization: Extend
   };
 };
 
+// Split an apiVersion ("group/version" or "v1") into its group and version parts
+export const splitApiVersion = (apiVersion: string): { group: string; version: string } => {
+  if (apiVersion?.includes('/')) {
+    const [group, version] = apiVersion.split('/');
+    return { group, version };
+  }
+  return { group: '', version: apiVersion || 'v1' };
+};
+
+// Find the API resource the cluster currently serves for a group/kind.
+// Discovery only ever reports the versions a cluster still serves, so a version coming from a
+// stored manifest, an owner reference or a hard coded default may already be gone - Flux 2.8
+// for instance removed source.toolkit.fluxcd.io/v1beta2 and helm.toolkit.fluxcd.io/v2beta1.
+// Prefer an exact version match and fall back to any served version of the same group/kind.
+export const findApiResource = (
+  apiResources: any[],
+  group: string,
+  kind: string,
+  version?: string,
+): any | undefined => {
+  const candidates = (apiResources || []).filter(resource =>
+    resource?.kind?.toLowerCase() === kind.toLowerCase() &&
+    (group ? resource.group === group : !resource.group)
+  );
+  if (candidates.length === 0) return undefined;
+  if (version) {
+    const exact = candidates.find(resource => resource.version === version);
+    if (exact) return exact;
+  }
+  return candidates[0];
+};
+
+// Get the apiVersion the cluster serves for the given kind, falling back to the supplied one
+// when the kind is unknown to discovery.
+export const getServedApiVersion = (kind: string, apiVersion: string, apiResources: any[]): string => {
+  const { group, version } = splitApiVersion(apiVersion);
+  const match = findApiResource(apiResources, group, kind, version);
+  if (!match) return apiVersion;
+  return match.group ? `${match.group}/${match.version}` : match.version;
+};
+
 // Get the correct plural resource name from API resources
 // This is needed because Kubernetes resource names don't always follow simple pluralization rules
 // (e.g., "OCIRepository" -> "ocirepositories", not "ocirepositorys")
 export const getResourceName = (kind: string, apiVersion: string, apiResources: any[]): string => {
   // Find the matching API resource to get the correct plural form
-  const group = apiVersion?.includes('/') ? apiVersion.split('/')[0] : '';
-  const version = apiVersion?.includes('/') ? apiVersion.split('/')[1] : apiVersion || 'v1';
-  
-  const matchingResource = apiResources.find(resource => 
-    resource.kind.toLowerCase() === kind.toLowerCase() && 
-    (group ? resource.group === group : (!resource.group && version === 'v1')) &&
-    resource.version === version
-  );
-  
+  const { group, version } = splitApiVersion(apiVersion);
+
+  const matchingResource = findApiResource(apiResources, group, kind, version);
+
   // If we found a matching resource, use its name (which is the plural form)
   if (matchingResource) {
     return matchingResource.name;

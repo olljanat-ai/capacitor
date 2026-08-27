@@ -18,6 +18,7 @@ import (
 
 	"github.com/gimlet-io/capacitor/pkg/kubernetes"
 	"github.com/labstack/echo/v4"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/rest"
 )
@@ -203,6 +204,91 @@ func removeManagedFieldsFromAny(v *interface{}) {
 	}
 }
 
+// fluxGroupKinds maps Flux API group prefixes to the resource kinds capacitor addresses
+var fluxGroupKinds = map[string][]string{
+	"kustomize.toolkit.fluxcd.io":    {"Kustomization"},
+	"helm.toolkit.fluxcd.io":         {"HelmRelease"},
+	"source.toolkit.fluxcd.io":       {"GitRepository", "HelmRepository", "HelmChart", "OCIRepository", "Bucket"},
+	"notification.toolkit.fluxcd.io": {"Alert", "Provider", "Receiver"},
+	"image.toolkit.fluxcd.io":        {"ImagePolicy", "ImageRepository", "ImageUpdateAutomation"},
+	"infra.contrib.fluxcd.io":        {"Terraform"},
+}
+
+// groupVersionsPreferredFirst returns the versions served by an API group with the
+// preferred version first, so callers resolve a kind against the newest version a
+// cluster serves before falling back to older ones.
+func groupVersionsPreferredFirst(group metav1.APIGroup) []string {
+	versions := make([]string, 0, len(group.Versions))
+	preferred := group.PreferredVersion.Version
+	if preferred != "" {
+		versions = append(versions, preferred)
+	}
+	for _, v := range group.Versions {
+		if v.Version != preferred {
+			versions = append(versions, v.Version)
+		}
+	}
+	return versions
+}
+
+// resolveFluxAPIPaths maps every Flux kind capacitor knows about to an API path template
+// built from the versions the cluster actually serves, e.g.
+// "Kustomization" -> "/apis/kustomize.toolkit.fluxcd.io/v1/namespaces/%s/kustomizations/%s".
+// Versions are tried preferred-first because Flux removes deprecated API versions between
+// releases (2.8 dropped source.toolkit.fluxcd.io/v1beta2 and helm.toolkit.fluxcd.io/v2beta1),
+// and a kind is not necessarily served by every version of its group.
+func resolveFluxAPIPaths(groups []metav1.APIGroup, resourcesFor func(groupVersion string) (*metav1.APIResourceList, error)) map[string]string {
+	discoveredPaths := make(map[string]string)
+
+	for _, group := range groups {
+		for groupPrefix, kinds := range fluxGroupKinds {
+			if !strings.Contains(group.Name, groupPrefix) {
+				continue
+			}
+
+			// Kinds of this group that still need an API path
+			remaining := make(map[string]bool, len(kinds))
+			for _, kind := range kinds {
+				if _, done := discoveredPaths[kind]; !done {
+					remaining[kind] = true
+				}
+			}
+			if len(remaining) == 0 {
+				continue
+			}
+
+			for _, version := range groupVersionsPreferredFirst(group) {
+				if len(remaining) == 0 {
+					break
+				}
+
+				groupVersion := fmt.Sprintf("%s/%s", group.Name, version)
+				resources, err := resourcesFor(groupVersion)
+				if err != nil {
+					log.Printf("Warning: failed to get resources for %s: %v", groupVersion, err)
+					continue
+				}
+
+				for _, resource := range resources.APIResources {
+					// Skip subresources such as kustomizations/status
+					if strings.Contains(resource.Name, "/") {
+						continue
+					}
+					if !remaining[resource.Kind] {
+						continue
+					}
+
+					// Build API path template: /apis/{group}/{version}/namespaces/{namespace}/{plural}/{name}
+					discoveredPaths[resource.Kind] = fmt.Sprintf("/apis/%s/%s/namespaces/%%s/%s/%%s", group.Name, version, resource.Name)
+					delete(remaining, resource.Kind)
+				}
+			}
+		}
+	}
+
+	return discoveredPaths
+}
+
 // discoverFluxAPIPaths discovers Flux API paths using Kubernetes discovery client
 // Returns a map of resource kind to API path template (e.g., "Kustomization" -> "/apis/kustomize.toolkit.fluxcd.io/v1/namespaces/%s/kustomizations/%s")
 // Uses sync.Once to ensure discovery happens only once per proxy instance
@@ -225,80 +311,7 @@ func (p *KubernetesProxy) discoverFluxAPIPaths() (map[string]string, error) {
 			return
 		}
 
-		// Map of Flux API group prefixes to their resource kinds
-		fluxGroupKinds := map[string][]string{
-			"kustomize.toolkit.fluxcd.io":    {"Kustomization"},
-			"helm.toolkit.fluxcd.io":         {"HelmRelease"},
-			"source.toolkit.fluxcd.io":       {"GitRepository", "HelmRepository", "HelmChart", "OCIRepository", "Bucket"},
-			"notification.toolkit.fluxcd.io": {"Alert", "Provider", "Receiver"},
-			"image.toolkit.fluxcd.io":        {"ImagePolicy", "ImageRepository", "ImageUpdate"},
-			"infra.contrib.fluxcd.io":        {"Terraform"},
-		}
-
-		// Map of resource kind to plural form
-		kindToPlural := map[string]string{
-			"Kustomization":   "kustomizations",
-			"HelmRelease":     "helmreleases",
-			"GitRepository":   "gitrepositories",
-			"HelmRepository":  "helmrepositories",
-			"HelmChart":       "helmcharts",
-			"OCIRepository":   "ocirepositories",
-			"Bucket":          "buckets",
-			"Alert":           "alerts",
-			"Provider":        "providers",
-			"Receiver":        "receivers",
-			"ImagePolicy":     "imagepolicies",
-			"ImageRepository": "imagerepositories",
-			"ImageUpdate":     "imageupdateautomations",
-			"Terraform":       "terraforms",
-		}
-
-		discoveredPaths := make(map[string]string)
-
-		// Iterate through API groups to find Flux groups
-		for _, group := range apiGroups.Groups {
-			for groupPrefix, kinds := range fluxGroupKinds {
-				if strings.Contains(group.Name, groupPrefix) {
-					// Find the preferred version
-					preferredVersion := group.PreferredVersion.Version
-					if preferredVersion == "" && len(group.Versions) > 0 {
-						preferredVersion = group.Versions[0].Version
-					}
-
-					// Get resources for this group version
-					groupVersion := fmt.Sprintf("%s/%s", group.Name, preferredVersion)
-					resources, err := discoveryClient.ServerResourcesForGroupVersion(groupVersion)
-					if err != nil {
-						log.Printf("Warning: failed to get resources for %s: %v", groupVersion, err)
-						continue
-					}
-
-					// Map each kind to its API path
-					for _, kind := range kinds {
-						plural, ok := kindToPlural[kind]
-						if !ok {
-							log.Printf("Warning: no plural form found for kind %s", kind)
-							continue
-						}
-
-						// Check if this resource exists in the discovered resources
-						found := false
-						for _, resource := range resources.APIResources {
-							if resource.Name == plural {
-								found = true
-								break
-							}
-						}
-
-						if found {
-							// Build API path template: /apis/{group}/{version}/namespaces/{namespace}/{plural}/{name}
-							apiPath := fmt.Sprintf("/apis/%s/%s/namespaces/%%s/%s/%%s", group.Name, preferredVersion, plural)
-							discoveredPaths[kind] = apiPath
-						}
-					}
-				}
-			}
-		}
+		discoveredPaths := resolveFluxAPIPaths(apiGroups.Groups, discoveryClient.ServerResourcesForGroupVersion)
 
 		// Cache the results
 		p.fluxAPIPathsMu.Lock()

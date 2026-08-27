@@ -9,7 +9,7 @@ import { TerminalViewer } from "./TerminalViewer.tsx";
 import type { Event } from "../../types/k8s.ts";
 import { stringify, parse } from "@std/yaml";
 import { useApiResourceStore } from "../../store/apiResourceStore.tsx";
-import { getResourceName } from "../../utils/k8s.ts";
+import { getResourceName, getServedApiVersion } from "../../utils/k8s.ts";
 import { Tabs } from "../Tabs.tsx";
 import hljs from "highlight.js";
 import { MetricsViewer } from "./MetricsViewer.tsx";
@@ -170,12 +170,15 @@ export function ResourceDrawer(props: {
       // We do not support fetching from remote clusters.
       const k8sPrefix = ctxName ? `/k8s/${ctxName}` : '/k8s';
       const isNamespaced = namespace && namespace !== '';
-      const resourcePath = apiVersion.includes('/') 
-        ? `${k8sPrefix}/apis/${apiVersion}` 
-        : `${k8sPrefix}/api/${apiVersion || 'v1'}`;
+      // Resolve the version the cluster actually serves - the resource may carry an apiVersion
+      // that has since been removed (e.g. Flux 2.8 dropped source.toolkit.fluxcd.io/v1beta2)
+      const apiResources = apiResourceStore.apiResources || [];
+      const servedApiVersion = getServedApiVersion(kind, apiVersion, apiResources);
+      const resourcePath = servedApiVersion.includes('/') 
+        ? `${k8sPrefix}/apis/${servedApiVersion}` 
+        : `${k8sPrefix}/api/${servedApiVersion || 'v1'}`;
       
       // Get the correct plural resource name
-      const apiResources = apiResourceStore.apiResources || [];
       const resourceName = getResourceName(kind, apiVersion, apiResources);
       
       url = isNamespaced
@@ -474,11 +477,12 @@ export function ResourceDrawer(props: {
       const k8sPrefix = ctxName ? `/k8s/${ctxName}` : "/k8s";
       const apiVersion = original.apiVersion || "v1";
       const isNamespaced = !!origNs;
-      const resourcePath = apiVersion.includes("/")
-        ? `${k8sPrefix}/apis/${apiVersion}`
-        : `${k8sPrefix}/api/${apiVersion}`;
-
       const apiResources = apiResourceStore.apiResources || [];
+      const servedApiVersion = getServedApiVersion(original.kind || "unknown", apiVersion, apiResources);
+      const resourcePath = servedApiVersion.includes("/")
+        ? `${k8sPrefix}/apis/${servedApiVersion}`
+        : `${k8sPrefix}/api/${servedApiVersion}`;
+
       const resourceName = getResourceName(original.kind || "unknown", apiVersion, apiResources);
 
       const url = isNamespaced
